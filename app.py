@@ -11,6 +11,7 @@ import pandas as pd
 from flask import Flask, Response, jsonify, render_template_string, request
 
 TIMEFRAME = "15m"
+WARMUP_SECONDS = 600  # Scan market for at least 10 minutes after Start before opening new trades
 STRATEGY_MAX_BALANCE = 3000.0
 POSITION_MARGIN = 500.0
 LEVERAGE = 15
@@ -346,6 +347,7 @@ class FuturesBotEngine:
         self.lock = threading.Lock()
         self.stop_event = threading.Event()
         self.running = False
+        self.warmup_until = 0.0
         self.dry_run = True
         self.worker_thread = None
         self.exchanges = [
@@ -367,7 +369,12 @@ class FuturesBotEngine:
         }
         self._load_state()
         for s in self.strategy_names:
-            self.append_log("Ready ($3,000 max cap | $500 @ 15x | BE +$20). Click Start.", s)
+            self.append_log("Ready ($3,000 max cap | $500 @ 15x | 10m scan warmup). Click Start.", s)
+
+    def _warmup_remaining_locked(self) -> float:
+        if not self.running:
+            return 0.0
+        return max(0.0, self.warmup_until - time.monotonic())
 
     def _effective_balance_locked(self, st: dict) -> float:
         raw_bal = STRATEGY_MAX_BALANCE + float(st.get("realized_pnl", 0.0))
@@ -439,9 +446,10 @@ class FuturesBotEngine:
             if self.running:
                 return {"ok": True, "running": True}
             self.running = True
+            self.warmup_until = time.monotonic() + WARMUP_SECONDS
             self.stop_event.clear()
         for s in self.strategy_names:
-            self.append_log("Bot started ($3,000 max cap | $500 @ 15x).", s)
+            self.append_log(f"Bot started. Scanning market for {WARMUP_SECONDS // 60} minutes before opening new trades.", s)
         self.worker_thread = threading.Thread(target=self._bot_loop, daemon=True)
         self.worker_thread.start()
         return {"ok": True, "running": True}
@@ -452,6 +460,7 @@ class FuturesBotEngine:
                 return {"ok": True, "running": False}
             self.stop_event.set()
             self.running = False
+            self.warmup_until = 0.0
             self._save_state_locked()
         for s in self.strategy_names:
             self.append_log("Bot stopped.", s)
@@ -671,6 +680,8 @@ class FuturesBotEngine:
                         p, sig, info = self._eval_coin(s, c, dfs[c])
                         with self.lock:
                             st = self.strategy_states[s]
+                            warmup_rem = self._warmup_remaining_locked()
+                            in_warmup = warmup_rem > 0.0
                             daily_pnl = self._today_realized_pnl_locked(st)
                             daily_cap_hit = daily_pnl <= DAILY_MAX_LOSS
                             if c in st["open_positions"]:
@@ -720,7 +731,7 @@ class FuturesBotEngine:
                             else:
                                 st["unrealized_pnl"] = upnl
                                 avail_bal = self._available_balance_locked(st)
-                                if sig in ("LONG", "SHORT") and len(st["open_positions"]) < MAX_OPEN_TRADES and not daily_cap_hit and avail_bal >= POSITION_MARGIN:
+                                if (not in_warmup) and sig in ("LONG", "SHORT") and len(st["open_positions"]) < MAX_OPEN_TRADES and not daily_cap_hit and avail_bal >= POSITION_MARGIN:
                                     liq_p = estimate_liq_price(p, sig, LEVERAGE)
                                     st["open_positions"][c] = {
                                         "strategy": safe_slug(s)[:8].upper(),
@@ -735,7 +746,14 @@ class FuturesBotEngine:
                                         "opened_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                                     }
                                     changed = True
-                            row_status = "IN TRADE" if c in st["open_positions"] else ("DAILY CAP" if daily_cap_hit else "SCANNING")
+                            if c in st["open_positions"]:
+                                row_status = "IN TRADE"
+                            elif in_warmup:
+                                row_status = f"WARMUP ({int(np.ceil(warmup_rem))}s)"
+                            elif daily_cap_hit:
+                                row_status = "DAILY CAP"
+                            else:
+                                row_status = "SCANNING"
                             st["scanner_rows"][c].update({"price": info["price"], "indicator": info["indicator"], "filter": info["filter"], "signal": sig, "status": row_status, "updated": datetime.now().strftime("%H:%M:%S")})
                         st["unrealized_pnl"] = upnl
                 if changed:
@@ -755,6 +773,7 @@ class FuturesBotEngine:
             is_new_plan = s in NEW_PLAN_STRATEGIES
             avail_bal = self._available_balance_locked(st)
             eff_bal = self._effective_balance_locked(st)
+            warmup_rem = int(np.ceil(self._warmup_remaining_locked()))
             positions_out = []
             for c, p in st["open_positions"].items():
                 be_active = bool(p.get("be_active")) or float(p.get("peak_pnl", 0.0)) >= BE_TRIGGER_PNL
@@ -786,7 +805,7 @@ class FuturesBotEngine:
                     "trail_lock": trail_txt,
                 })
             return {
-                "running": self.running, "dry_run": self.dry_run, "strategies": self.strategy_names,
+                "running": self.running, "warmup_remaining_sec": warmup_rem, "dry_run": self.dry_run, "strategies": self.strategy_names,
                 "selected_strategy": s, "max_open_trades": MAX_OPEN_TRADES, "open_count": len(st["open_positions"]),
                 "max_balance": STRATEGY_MAX_BALANCE, "strategy_balance": eff_bal, "available_balance": avail_bal,
                 "liquidations": st["liquidated_count"], "unrealized_pnl": st["unrealized_pnl"], "realized_pnl": st["realized_pnl"],
@@ -922,6 +941,7 @@ HTML = r"""<!DOCTYPE html>
     .btn-report { background: #0284c7; border-color: #38bdf8; font-weight: 700; }
     .pos { color: #22c55e; font-weight: 700; }
     .neg { color: #ef4444; font-weight: 700; }
+    .warn { color: #f59e0b; font-weight: 700; }
     .avail { color: #38bdf8; font-weight: 700; }
     .logs { background: #020617; padding: 10px; height: 220px; overflow-y: auto; border-radius: 8px; font-family: monospace; font-size: 12px; white-space: pre-wrap; border: 1px solid #1e293b; }
     .modal { display: none; position: fixed; inset: 0; background: rgba(2, 6, 23, 0.85); z-index: 1000; overflow-y: auto; padding: 20px; }
@@ -997,6 +1017,11 @@ HTML = r"""<!DOCTYPE html>
   <script>
     const fmt = n => (n >= 0 ? '+$' : '-$') + Math.abs(n).toFixed(2);
     const fmtUsd = n => '$' + Number(n || 0).toLocaleString('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 2});
+    const fmtTimer = sec => {
+      const m = Math.floor(sec / 60);
+      const s = sec % 60;
+      return `${m}:${String(s).padStart(2, '0')}`;
+    };
     async function post(u, b={}) {
       try {
         const r = await fetch(u, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(b)});
@@ -1079,7 +1104,17 @@ HTML = r"""<!DOCTYPE html>
         }
         s.value = d.selected_strategy;
         document.getElementById('dry').checked = d.dry_run;
-        document.getElementById('st').textContent = d.running ? 'RUNNING' : 'STOPPED';
+        const stEl = document.getElementById('st');
+        if (!d.running) {
+          stEl.className = '';
+          stEl.textContent = 'STOPPED';
+        } else if (d.warmup_remaining_sec > 0) {
+          stEl.className = 'warn';
+          stEl.textContent = `SCANNING (${fmtTimer(d.warmup_remaining_sec)})`;
+        } else {
+          stEl.className = 'pos';
+          stEl.textContent = 'RUNNING';
+        }
         document.getElementById('av').textContent = fmtUsd(d.available_balance);
         document.getElementById('op').textContent = `${d.open_count} / ${d.max_open_trades}`;
         document.getElementById('lq').textContent = d.liquidations;
@@ -1089,7 +1124,9 @@ HTML = r"""<!DOCTYPE html>
         document.getElementById('ps').innerHTML = d.positions.length ? d.positions.map(p => `<tr><td>${p.coin}</td><td>${p.side}</td><td>${p.entry}</td><td>${p.liq_price}</td><td>${p.current}</td><td class="${p.live_pnl_num>=0?'pos':'neg'}">${p.live_pnl}</td><td>${p.peak_pnl}</td><td>${p.trail_lock}</td><td><button type="button" onclick="post('/api/close-trade',{coin:'${p.coin}'})">Close</button></td></tr>`).join('') : `<tr><td colspan="9">No open positions</td></tr>`;
         document.getElementById('lg').textContent = d.logs.length ? d.logs.join('\n') : 'No logs yet.';
       } catch (e) {
-        document.getElementById('st').textContent = 'ERROR';
+        const stEl = document.getElementById('st');
+        stEl.className = 'neg';
+        stEl.textContent = 'ERROR';
         document.getElementById('lg').textContent = 'Dashboard fetch error: ' + e;
       }
     }
