@@ -11,6 +11,7 @@ import pandas as pd
 from flask import Flask, Response, jsonify, render_template_string, request
 
 TIMEFRAME = "15m"
+STRATEGY_MAX_BALANCE = 3000.0
 POSITION_MARGIN = 500.0
 LEVERAGE = 15
 NOTIONAL = POSITION_MARGIN * LEVERAGE  # $7,500 position size
@@ -366,7 +367,17 @@ class FuturesBotEngine:
         }
         self._load_state()
         for s in self.strategy_names:
-            self.append_log("Ready ($500 @ 15x | BE +$20). Click Start.", s)
+            self.append_log("Ready ($3,000 max cap | $500 @ 15x | BE +$20). Click Start.", s)
+
+    def _effective_balance_locked(self, st: dict) -> float:
+        raw_bal = STRATEGY_MAX_BALANCE + float(st.get("realized_pnl", 0.0))
+        return max(0.0, min(STRATEGY_MAX_BALANCE, raw_bal))
+
+    def _available_balance_locked(self, st: dict) -> float:
+        eff_bal = self._effective_balance_locked(st)
+        locked_margin = len(st.get("open_positions", {})) * POSITION_MARGIN
+        upnl = float(st.get("unrealized_pnl", 0.0))
+        return max(0.0, eff_bal - locked_margin + upnl)
 
     def _load_state(self):
         if not os.path.exists(self.state_path):
@@ -430,7 +441,7 @@ class FuturesBotEngine:
             self.running = True
             self.stop_event.clear()
         for s in self.strategy_names:
-            self.append_log("Bot started ($500 @ 15x | BE +$20).", s)
+            self.append_log("Bot started ($3,000 max cap | $500 @ 15x).", s)
         self.worker_thread = threading.Thread(target=self._bot_loop, daemon=True)
         self.worker_thread.start()
         return {"ok": True, "running": True}
@@ -445,6 +456,24 @@ class FuturesBotEngine:
         for s in self.strategy_names:
             self.append_log("Bot stopped.", s)
         return {"ok": True, "running": False}
+
+    def reset_all_funds(self):
+        with self.lock:
+            for s in self.strategy_names:
+                st = self.strategy_states[s]
+                st["open_positions"] = {}
+                st["closed_trades"] = []
+                st["realized_pnl"] = 0.0
+                st["unrealized_pnl"] = 0.0
+                st["liquidated_count"] = 0
+                for c in st["coins"]:
+                    st["scanner_rows"][c]["prev_dir"] = None
+                    if st["scanner_rows"][c]["status"] in ("IN TRADE", "DAILY CAP"):
+                        st["scanner_rows"][c]["status"] = "SCANNING" if self.running else "IDLE"
+            self._save_state_locked()
+        for s in self.strategy_names:
+            self.append_log("All strategy funds reset to $3,000.00 available balance.", s)
+        return {"ok": True, "reset": "all_strategies"}
 
     def set_strategy(self, s: str):
         with self.lock:
@@ -688,21 +717,24 @@ class FuturesBotEngine:
                                     changed = True
                                 else:
                                     upnl += pnl
-                            elif sig in ("LONG", "SHORT") and len(st["open_positions"]) < MAX_OPEN_TRADES and not daily_cap_hit:
-                                liq_p = estimate_liq_price(p, sig, LEVERAGE)
-                                st["open_positions"][c] = {
-                                    "strategy": safe_slug(s)[:8].upper(),
-                                    "side": sig,
-                                    "entry": p,
-                                    "liq_price": liq_p,
-                                    "current_price": p,
-                                    "live_pnl": 0.0,
-                                    "peak_pnl": 0.0,
-                                    "be_active": False,
-                                    "trail_active": False,
-                                    "opened_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                                }
-                                changed = True
+                            else:
+                                st["unrealized_pnl"] = upnl
+                                avail_bal = self._available_balance_locked(st)
+                                if sig in ("LONG", "SHORT") and len(st["open_positions"]) < MAX_OPEN_TRADES and not daily_cap_hit and avail_bal >= POSITION_MARGIN:
+                                    liq_p = estimate_liq_price(p, sig, LEVERAGE)
+                                    st["open_positions"][c] = {
+                                        "strategy": safe_slug(s)[:8].upper(),
+                                        "side": sig,
+                                        "entry": p,
+                                        "liq_price": liq_p,
+                                        "current_price": p,
+                                        "live_pnl": 0.0,
+                                        "peak_pnl": 0.0,
+                                        "be_active": False,
+                                        "trail_active": False,
+                                        "opened_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                                    }
+                                    changed = True
                             row_status = "IN TRADE" if c in st["open_positions"] else ("DAILY CAP" if daily_cap_hit else "SCANNING")
                             st["scanner_rows"][c].update({"price": info["price"], "indicator": info["indicator"], "filter": info["filter"], "signal": sig, "status": row_status, "updated": datetime.now().strftime("%H:%M:%S")})
                         st["unrealized_pnl"] = upnl
@@ -721,6 +753,8 @@ class FuturesBotEngine:
             s = self.selected_strategy
             st = self.strategy_states[s]
             is_new_plan = s in NEW_PLAN_STRATEGIES
+            avail_bal = self._available_balance_locked(st)
+            eff_bal = self._effective_balance_locked(st)
             positions_out = []
             for c, p in st["open_positions"].items():
                 be_active = bool(p.get("be_active")) or float(p.get("peak_pnl", 0.0)) >= BE_TRIGGER_PNL
@@ -754,6 +788,7 @@ class FuturesBotEngine:
             return {
                 "running": self.running, "dry_run": self.dry_run, "strategies": self.strategy_names,
                 "selected_strategy": s, "max_open_trades": MAX_OPEN_TRADES, "open_count": len(st["open_positions"]),
+                "max_balance": STRATEGY_MAX_BALANCE, "strategy_balance": eff_bal, "available_balance": avail_bal,
                 "liquidations": st["liquidated_count"], "unrealized_pnl": st["unrealized_pnl"], "realized_pnl": st["realized_pnl"],
                 "scanner": [{"coin": c, **st["scanner_rows"][c]} for c in st["coins"]],
                 "positions": positions_out,
@@ -767,6 +802,7 @@ class FuturesBotEngine:
             trade_rows = []
             total_realized = 0.0
             total_unrealized = 0.0
+            total_available = 0.0
             total_open = 0
             total_closed = 0
             total_wins = 0
@@ -783,11 +819,13 @@ class FuturesBotEngine:
                 open_cnt = len(opens)
                 rpnl = float(st["realized_pnl"])
                 upnl = float(st["unrealized_pnl"])
+                avail = self._available_balance_locked(st)
                 liq = int(st["liquidated_count"])
                 win_rate = (wins / closed_cnt * 100.0) if closed_cnt > 0 else 0.0
 
                 total_realized += rpnl
                 total_unrealized += upnl
+                total_available += avail
                 total_open += open_cnt
                 total_closed += closed_cnt
                 total_wins += wins
@@ -796,6 +834,7 @@ class FuturesBotEngine:
 
                 summary_rows.append({
                     "strategy": s,
+                    "available_balance": avail,
                     "open_count": open_cnt,
                     "closed_count": closed_cnt,
                     "wins": wins,
@@ -838,6 +877,7 @@ class FuturesBotEngine:
             return {
                 "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                 "totals": {
+                    "available_balance": total_available,
                     "open_count": total_open,
                     "closed_count": total_closed,
                     "wins": total_wins,
@@ -864,13 +904,13 @@ HTML = r"""<!DOCTYPE html>
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="theme-color" content="#0f172a" />
   <link rel="icon" type="image/svg+xml" href="/logo.svg" />
-  <title>15m Futures Bot ($500 @ 15x)</title>
+  <title>15m Futures Bot ($3,000 Cap | $500 @ 15x)</title>
   <style>
     body { margin: 0; font-family: Arial, sans-serif; background: #0f172a; color: #e2e8f0; }
     .bar { background: #111827; padding: 12px 16px; display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; border-bottom: 1px solid #1e293b; }
     .brand { display: flex; align-items: center; gap: 10px; color: #38bdf8; font-weight: 700; }
     .brand img { width: 32px; height: 32px; border-radius: 8px; display: block; }
-    .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 10px; padding: 12px 16px; }
+    .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; padding: 12px 16px; }
     .kpi { background: #1e293b; padding: 10px 12px; border-radius: 8px; border: 1px solid #334155; }
     .wrap { padding: 0 16px 20px; display: flex; flex-direction: column; gap: 14px; }
     .tbox { overflow-x: auto; background: #111827; border-radius: 8px; border: 1px solid #1e293b; }
@@ -878,9 +918,11 @@ HTML = r"""<!DOCTYPE html>
     th, td { padding: 8px; text-align: center; border-bottom: 1px solid #1e293b; white-space: nowrap; }
     th { background: #1e293b; }
     button, select { padding: 6px 10px; border-radius: 6px; border: 1px solid #334155; background: #1e293b; color: #fff; cursor: pointer; }
+    .btn-reset { background: #7f1d1d; border-color: #ef4444; font-weight: 700; }
     .btn-report { background: #0284c7; border-color: #38bdf8; font-weight: 700; }
     .pos { color: #22c55e; font-weight: 700; }
     .neg { color: #ef4444; font-weight: 700; }
+    .avail { color: #38bdf8; font-weight: 700; }
     .logs { background: #020617; padding: 10px; height: 220px; overflow-y: auto; border-radius: 8px; font-family: monospace; font-size: 12px; white-space: pre-wrap; border: 1px solid #1e293b; }
     .modal { display: none; position: fixed; inset: 0; background: rgba(2, 6, 23, 0.85); z-index: 1000; overflow-y: auto; padding: 20px; }
     .modal-box { max-width: 1150px; margin: 0 auto; background: #111827; border: 1px solid #334155; border-radius: 10px; padding: 16px; }
@@ -890,17 +932,19 @@ HTML = r"""<!DOCTYPE html>
 </head>
 <body>
   <div class="bar">
-    <div class="brand"><img src="/logo.svg" alt="Logo" /><span id="title">15m Futures Bot ($500 @ 15x)</span></div>
+    <div class="brand"><img src="/logo.svg" alt="Logo" /><span id="title">15m Futures Bot ($3,000 Cap | $500 @ 15x)</span></div>
     <div>
       <select id="strat" onchange="post('/api/strategy',{strategy:this.value})"></select>
       <label style="margin:0 8px;color:#f59e0b;"><input type="checkbox" id="dry" onchange="post('/api/dry-run',{dry_run:this.checked})" checked /> Dry-Run</label>
       <button id="btnStart" type="button" onclick="post('/api/start')">Start</button>
       <button id="btnStop" type="button" onclick="post('/api/stop')">Stop</button>
+      <button id="btnReset" class="btn-reset" type="button" onclick="resetFunds()">Reset Funds</button>
       <button id="btnReport" class="btn-report" type="button" onclick="openReport()">Report</button>
     </div>
   </div>
   <div class="kpis">
     <div class="kpi"><div>Status</div><div id="st">-</div></div>
+    <div class="kpi"><div>Available Balance</div><div id="av" class="avail">$3,000.00</div></div>
     <div class="kpi"><div>Open</div><div id="op">0 / 5</div></div>
     <div class="kpi"><div>Liquidations</div><div id="lq">0</div></div>
     <div class="kpi"><div>Unrealized PnL</div><div id="up">$+0.00</div></div>
@@ -930,7 +974,7 @@ HTML = r"""<!DOCTYPE html>
         <table>
           <thead>
             <tr>
-              <th>Strategy</th><th>Open</th><th>Closed</th><th>Wins</th><th>Losses</th><th>Win Rate</th><th>Liq</th><th>Unrealized PnL</th><th>Realized PnL</th><th>Net PnL</th>
+              <th>Strategy</th><th>Available Balance</th><th>Open</th><th>Closed</th><th>Wins</th><th>Losses</th><th>Win Rate</th><th>Liq</th><th>Unrealized PnL</th><th>Realized PnL</th><th>Net PnL</th>
             </tr>
           </thead>
           <tbody id="repStratBody"></tbody>
@@ -952,6 +996,7 @@ HTML = r"""<!DOCTYPE html>
 
   <script>
     const fmt = n => (n >= 0 ? '+$' : '-$') + Math.abs(n).toFixed(2);
+    const fmtUsd = n => '$' + Number(n || 0).toLocaleString('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 2});
     async function post(u, b={}) {
       try {
         const r = await fetch(u, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(b)});
@@ -959,6 +1004,13 @@ HTML = r"""<!DOCTYPE html>
         await tick();
       } catch (e) {
         document.getElementById('lg').textContent = 'Action error: ' + e;
+      }
+    }
+    async function resetFunds() {
+      if (!confirm('Reset funds, open positions, and PnL across ALL strategies to $3,000.00?')) return;
+      await post('/api/reset-funds');
+      if (document.getElementById('reportModal').style.display === 'block') {
+        await openReport();
       }
     }
     async function openReport() {
@@ -972,6 +1024,7 @@ HTML = r"""<!DOCTYPE html>
         document.getElementById('repTime').textContent = 'Report Time: ' + r.generated_at;
         const t = r.totals;
         document.getElementById('repKpis').innerHTML = `
+          <div class="kpi"><div>Total Available</div><div class="avail">${fmtUsd(t.available_balance)}</div></div>
           <div class="kpi"><div>Total Open</div><div>${t.open_count}</div></div>
           <div class="kpi"><div>Total Closed</div><div>${t.closed_count} (W:${t.wins} / L:${t.losses})</div></div>
           <div class="kpi"><div>Win Rate</div><div>${t.win_rate}</div></div>
@@ -982,6 +1035,7 @@ HTML = r"""<!DOCTYPE html>
         document.getElementById('repStratBody').innerHTML = r.strategies.map(s => `
           <tr>
             <td style="text-align:left;font-weight:700;">${s.strategy}</td>
+            <td class="avail">${fmtUsd(s.available_balance)}</td>
             <td>${s.open_count}</td>
             <td>${s.closed_count}</td>
             <td class="pos">${s.wins}</td>
@@ -1026,6 +1080,7 @@ HTML = r"""<!DOCTYPE html>
         s.value = d.selected_strategy;
         document.getElementById('dry').checked = d.dry_run;
         document.getElementById('st').textContent = d.running ? 'RUNNING' : 'STOPPED';
+        document.getElementById('av').textContent = fmtUsd(d.available_balance);
         document.getElementById('op').textContent = `${d.open_count} / ${d.max_open_trades}`;
         document.getElementById('lq').textContent = d.liquidations;
         document.getElementById('up').textContent = fmt(d.unrealized_pnl);
@@ -1078,6 +1133,11 @@ def api_start():
 @app.route("/api/stop", methods=["POST"])
 def api_stop():
     return jsonify(bot_engine.stop())
+
+
+@app.route("/api/reset-funds", methods=["POST"])
+def api_reset_funds():
+    return jsonify(bot_engine.reset_all_funds())
 
 
 @app.route("/api/strategy", methods=["POST"])
