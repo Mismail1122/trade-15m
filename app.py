@@ -19,9 +19,11 @@ NOTIONAL = POSITION_MARGIN * LEVERAGE
 MAINT_MARGIN_BUFFER = 0.005
 
 SL_DOLLARS = -10.0
-BE_TRIGGER_PNL = 10.0
 BE_PROFIT_LOCK = 0.0
-TP_DOLLARS = 90.0
+EARLY_LOCK_MIN_PEAK = 9.0
+EARLY_LOCK_MAX_PEAK = 14.75
+EARLY_LOCK_EXIT_PNL = 5.0
+LADDER_90_PLUS_STEP = 5.0
 
 NEW_PLAN_STRATEGIES = {
     "EMA 9/15 Crossover (Multi-Coin)",
@@ -30,8 +32,9 @@ NEW_PLAN_STRATEGIES = {
     "S/R Rejection + EMA 20/50",
 }
 
-# Step ladder: (peak_touch, pullback_trigger, locked_pnl)
-STEP_LADDER = [
+# Step ladder up to 85: (peak_touch, pullback_trigger, locked_pnl)
+# From +$90 onwards, it scales dynamically every +$5 (90, 95, 100, 105...) with trigger = touch - 4 and lock = touch - 5
+BASE_STEP_LADDER = [
     (15.0, 11.0, 10.0),
     (20.0, 16.0, 15.0),
     (25.0, 21.0, 20.0),
@@ -42,7 +45,6 @@ STEP_LADDER = [
     (55.0, 51.0, 50.0),
     (65.0, 61.0, 60.0),
     (75.0, 71.0, 70.0),
-    (90.0, 83.0, 80.0),
 ]
 
 DAILY_MAX_LOSS = -50.0
@@ -93,13 +95,20 @@ def is_price_liquidated(side: str, mark_price: float, liq_price: float, pnl: flo
 
 
 def evaluate_ladder_exit(peak_pnl: float, current_pnl: float):
-    """Returns (active_trigger, active_lock, hit_bool, reason_str)."""
+    """Returns (active_trigger, active_lock, hit_bool, reason_str).
+    Scales in $5 steps from +$90 upwards without capping at $90.
+    """
     active_trigger = None
     active_lock = None
-    for touch, trigger, lock in STEP_LADDER:
+    for touch, trigger, lock in BASE_STEP_LADDER:
         if peak_pnl >= touch:
             active_trigger = trigger
             active_lock = lock
+    if peak_pnl >= 90.0:
+        steps_above_90 = int((peak_pnl - 90.0) // LADDER_90_PLUS_STEP)
+        touch = 90.0 + steps_above_90 * LADDER_90_PLUS_STEP
+        active_trigger = touch - 4.0
+        active_lock = touch - 5.0
     if active_trigger is not None and current_pnl < active_trigger:
         reason = f"Ladder Lock (Peak +${peak_pnl:.2f} -> Pullback < +${active_trigger:.2f}, Lock +${active_lock:.2f})"
         return active_trigger, active_lock, True, reason
@@ -399,7 +408,7 @@ class FuturesBotEngine:
         }
         self._load_state()
         for s in self.strategy_names:
-            self.append_log("Ready ($3,000 cap | $500 @ 15x | SL -$10 | BE +$10 | Ladder TP +$90). Click Start.", s)
+            self.append_log("Ready ($3,000 cap | $500 @ 15x | SL -$10 | Peak $9-$14.75 -> Exit $5 | Ladder 90+ ($5 Step)). Click Start.", s)
 
     def _warmup_remaining_locked(self) -> float:
         if not self.running:
@@ -578,7 +587,7 @@ class FuturesBotEngine:
             liq_p,
             float(exit_p),
             float(pos.get("peak_pnl", pnl)),
-            bool(pos.get("trail_active", False) or pos.get("be_active", False)),
+            bool(pos.get("trail_active", False) or pos.get("early_lock_active", False)),
             float(pnl),
             reason,
             bucket,
@@ -744,8 +753,10 @@ class FuturesBotEngine:
                                 peak_val = float(pos["peak_pnl"])
                                 reason = None
 
-                                if peak_val >= BE_TRIGGER_PNL:
-                                    pos["be_active"] = True
+                                if EARLY_LOCK_MIN_PEAK <= peak_val <= EARLY_LOCK_MAX_PEAK:
+                                    pos["early_lock_active"] = True
+                                elif peak_val > EARLY_LOCK_MAX_PEAK:
+                                    pos["early_lock_active"] = False
 
                                 active_trigger, active_lock, ladder_hit, ladder_reason = evaluate_ladder_exit(peak_val, pnl)
                                 if active_trigger is not None:
@@ -755,15 +766,10 @@ class FuturesBotEngine:
 
                                 if is_price_liquidated(pos["side"], p, liq_p, pnl):
                                     reason = f"LIQUIDATED (@ {liq_p:.4f})"
-                                elif peak_val >= TP_DOLLARS:
-                                    reason = f"Peak TP (+${TP_DOLLARS:.0f} Touched)"
                                 elif ladder_hit:
                                     reason = ladder_reason
-                                elif pos.get("be_active") and pnl < BE_PROFIT_LOCK:
-                                    if pnl < 0:
-                                        reason = f"Breakeven SL (Loss {pnl:+.2f})"
-                                    else:
-                                        reason = f"Breakeven SL (Profit {pnl:+.2f})"
+                                elif (EARLY_LOCK_MIN_PEAK <= peak_val <= EARLY_LOCK_MAX_PEAK) and pnl <= EARLY_LOCK_EXIT_PNL:
+                                    reason = f"Early Profit Lock (Peak +${peak_val:.2f} -> Pullback <= +${EARLY_LOCK_EXIT_PNL:.2f})"
                                 elif pnl <= SL_DOLLARS:
                                     reason = f"SL (${SL_DOLLARS:.0f})"
 
@@ -786,7 +792,7 @@ class FuturesBotEngine:
                                         "current_price": p,
                                         "live_pnl": 0.0,
                                         "peak_pnl": 0.0,
-                                        "be_active": False,
+                                        "early_lock_active": False,
                                         "trail_active": False,
                                         "opened_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                                     }
@@ -821,14 +827,14 @@ class FuturesBotEngine:
             positions_out = []
             for c, p in st["open_positions"].items():
                 peak_val = float(p.get("peak_pnl", 0.0))
-                be_active = bool(p.get("be_active")) or peak_val >= BE_TRIGGER_PNL
+                early_lock = (EARLY_LOCK_MIN_PEAK <= peak_val <= EARLY_LOCK_MAX_PEAK) or bool(p.get("early_lock_active"))
                 active_trigger, active_lock, _, _ = evaluate_ladder_exit(peak_val, float(p.get("live_pnl", 0.0)))
                 if active_trigger is not None:
                     trail_txt = f"Lock +${active_lock:.0f} (< +${active_trigger:.0f})"
-                elif be_active:
-                    trail_txt = "BE Entry ($0) ACTIVE"
+                elif early_lock and peak_val < 15.0:
+                    trail_txt = f"Early Lock <= +${EARLY_LOCK_EXIT_PNL:.0f} (Peak $9-$14.75)"
                 else:
-                    trail_txt = f"Waiting (BE +${BE_TRIGGER_PNL:.0f} / Step +$15)"
+                    trail_txt = f"Waiting (Lock +${EARLY_LOCK_MIN_PEAK:.0f} / Step +$15)"
                 positions_out.append({
                     "coin": c,
                     "strategy": p["strategy"],
