@@ -1004,8 +1004,8 @@ HTML = r"""<!DOCTYPE html>
     .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; padding: 12px 16px; }
     .kpi { background: #1e293b; padding: 10px 12px; border-radius: 8px; border: 1px solid #334155; }
     .wrap { padding: 0 16px 20px; display: flex; flex-direction: column; gap: 14px; }
-    .tbox { overflow-x: auto; background: #111827; border-radius: 8px; border: 1px solid #1e293b; }
-    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    .tbox { overflow-x: auto; direction: ltr; text-align: left; background: #111827; border-radius: 8px; border: 1px solid #1e293b; }
+    table { width: 100%; direction: ltr; border-collapse: collapse; font-size: 13px; }
     th, td { padding: 8px; text-align: center; border-bottom: 1px solid #1e293b; white-space: nowrap; }
     th { background: #1e293b; }
     button, select { padding: 6px 10px; border-radius: 6px; border: 1px solid #334155; background: #1e293b; color: #fff; cursor: pointer; }
@@ -1173,8 +1173,7 @@ HTML = r"""<!DOCTYPE html>
           </tr>
         `;
         document.getElementById('repStratBody').innerHTML = stratRowsHtml + totalRowHtml;
-        const ltrBox = document.querySelector('.ltr-box');
-      if (ltrBox) ltrBox.scrollLeft = 0;
+        document.querySelectorAll('#reportModal .tbox').forEach(box => { box.scrollLeft = 0; });
       document.getElementById('repTradesBody').innerHTML = r.trades.length ? r.trades.map(tr => `
           <tr>
             <td>${tr.time}</td>
