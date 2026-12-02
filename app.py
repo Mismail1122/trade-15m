@@ -1,5 +1,5 @@
 """
-Crypto Futures Trading Bot - Updated Exit Logic & Strategy Coins Configuration
+Crypto Futures Trading Bot - Updated Exit Logic, Strategy Coins & Live Available Balance
 """
 
 import time
@@ -83,6 +83,47 @@ UPPER_TRAIL_DIFF_LOW: float = 4.0         # $15 <= peak <= $50 -> close if curre
 UPPER_TRAIL_DIFF_HIGH: float = 5.0        # peak > $50 -> close if current_pnl <= peak_pnl - $5
 
 
+class BalanceTracker:
+    """
+    Tracks initial/base balance, cumulative realized net profit, and live available balance.
+    Whenever a trade closes and net_profit is realized, it is automatically added to
+    available_balance (and can also reflect negative net_profit if a trade closes at a loss).
+    """
+
+    def __init__(self, initial_available_balance: float = 0.0) -> None:
+        self.base_balance: float = float(initial_available_balance)
+        self.available_balance: float = float(initial_available_balance)
+        self.cumulative_net_profit: float = 0.0
+
+    def sync_base_balance(self, exchange_available_balance: float) -> None:
+        """Optionally syncs base balance with exchange balance while preserving tracked net profit."""
+        self.base_balance = float(exchange_available_balance)
+        self.available_balance = self.base_balance + self.cumulative_net_profit
+
+    def apply_closed_trade_net_profit(self, net_profit: float) -> float:
+        """
+        Adds realized net_profit (after fees/funding if already included in net_profit)
+        directly into available_balance and returns the updated available_balance.
+        """
+        realized = float(net_profit)
+        self.cumulative_net_profit += realized
+        self.available_balance += realized
+        logger.info(
+            "Net PnL applied: %+.2f | Cumulative Net Profit: %+.2f | Available Balance: %.2f",
+            realized,
+            self.cumulative_net_profit,
+            self.available_balance,
+        )
+        return self.available_balance
+
+    def get_snapshot(self) -> Dict[str, float]:
+        return {
+            "base_balance": round(self.base_balance, 2),
+            "cumulative_net_profit": round(self.cumulative_net_profit, 2),
+            "available_balance": round(self.available_balance, 2),
+        }
+
+
 def compute_dynamic_sl(peak_pnl: float, base_sl: float = -10.0) -> float:
     """
     For Peak < $6: trailing stop moves up as peak_pnl - $10, never worse than base_sl (-$10).
@@ -147,5 +188,7 @@ def evaluate_exit_condition(
 
 
 if __name__ == "__main__":
+    tracker = BalanceTracker(initial_available_balance=200.0)
+    tracker.apply_closed_trade_net_profit(8.50)
     logger.info("Loaded %d strategies and %d strategy-coin pairs.", len(STRATEGY_COINS), sum(len(v) for v in STRATEGY_COINS.values()))
-    logger.info("Poll interval: %.1fs | Timeframe: %s", POLL_INTERVAL_SECONDS, SIGNAL_TIMEFRAME)
+    logger.info("Poll interval: %.1fs | Timeframe: %s | Snapshot: %s", POLL_INTERVAL_SECONDS, SIGNAL_TIMEFRAME, tracker.get_snapshot())
