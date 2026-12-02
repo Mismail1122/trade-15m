@@ -11,24 +11,17 @@ import pandas as pd
 from flask import Flask, Response, jsonify, render_template_string, request
 
 TIMEFRAME = "15m"
-WARMUP_SECONDS = 600  # Scan market for at least 10 minutes after Start before opening new trades
+WARMUP_SECONDS = 600
 STRATEGY_MAX_BALANCE = 3000.0
 POSITION_MARGIN = 500.0
 LEVERAGE = 15
-NOTIONAL = POSITION_MARGIN * LEVERAGE  # $7,500 position size
+NOTIONAL = POSITION_MARGIN * LEVERAGE
 MAINT_MARGIN_BUFFER = 0.005
 
-# Scaled risk & exit levels for $500 @ 15x ($7,500 notional)
-SL_DOLLARS = -25.0
-
-# Early Breakeven at +$20 peak (moves SL to Entry $0 without cutting early at +$5)
-BE_TRIGGER_PNL = 20.0
+SL_DOLLARS = -10.0
+BE_TRIGGER_PNL = 10.0
 BE_PROFIT_LOCK = 0.0
-
-# Group A (Classic): 1:3 RRR -> TP at +$75, lock +$40 once peak reaches +$50
-TP_DOLLARS = 75.0
-TRAIL_START = 50.0
-TRAIL_LOCK = 40.0
+TP_DOLLARS = 90.0
 
 NEW_PLAN_STRATEGIES = {
     "EMA 9/15 Crossover (Multi-Coin)",
@@ -37,13 +30,22 @@ NEW_PLAN_STRATEGIES = {
     "S/R Rejection + EMA 20/50",
 }
 
-# Group B (Dynamic Trail): Above +$25 peak, trail $6.50 below peak
-NEW_TRAIL_START = 25.0
-NEW_TRAIL_DRAWDOWN = 6.5
+# Step ladder: (peak_touch, pullback_trigger, locked_pnl)
+STEP_LADDER = [
+    (15.0, 11.0, 10.0),
+    (20.0, 16.0, 15.0),
+    (25.0, 21.0, 20.0),
+    (30.0, 26.0, 25.0),
+    (35.0, 31.0, 30.0),
+    (40.0, 36.0, 35.0),
+    (45.0, 41.0, 40.0),
+    (55.0, 51.0, 50.0),
+    (65.0, 61.0, 60.0),
+    (75.0, 71.0, 70.0),
+    (90.0, 83.0, 80.0),
+]
 
-# Daily realized loss cap per strategy
 DAILY_MAX_LOSS = -50.0
-
 MAX_OPEN_TRADES = 5
 LOGS_ROOT_DIR = "strategy_logs"
 STATE_FILE = "bot_state.json"
@@ -62,7 +64,7 @@ STRATEGY_COINS = {
 TRADE_CSV_COLUMNS = [
     "timestamp", "mode", "strategy", "coin", "side",
     "entry_price", "liq_price", "exit_price", "peak_pnl",
-    "trail_active", "pnl_dollars", "reason",
+    "trail_active", "pnl_dollars", "reason", "close_bucket",
 ]
 
 SVG_LOGO = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
@@ -90,6 +92,33 @@ def is_price_liquidated(side: str, mark_price: float, liq_price: float, pnl: flo
     return (mark_price <= liq_price) if side == "LONG" else (mark_price >= liq_price)
 
 
+def evaluate_ladder_exit(peak_pnl: float, current_pnl: float):
+    """Returns (active_trigger, active_lock, hit_bool, reason_str)."""
+    active_trigger = None
+    active_lock = None
+    for touch, trigger, lock in STEP_LADDER:
+        if peak_pnl >= touch:
+            active_trigger = trigger
+            active_lock = lock
+    if active_trigger is not None and current_pnl < active_trigger:
+        reason = f"Ladder Lock (Peak +${peak_pnl:.2f} -> Pullback < +${active_trigger:.2f}, Lock +${active_lock:.2f})"
+        return active_trigger, active_lock, True, reason
+    return active_trigger, active_lock, False, None
+
+
+def classify_close_bucket(pnl: float, reason: str) -> str:
+    r = str(reason or "")
+    if r.startswith("LIQUIDATED"):
+        return "LOSS"
+    if r.startswith("Breakeven") or r.startswith("BE "):
+        return "BE"
+    if pnl > 0:
+        return "WIN"
+    if pnl < 0:
+        return "LOSS"
+    return "BE"
+
+
 class StrategyLogManager:
     def __init__(self, base_dir: str = LOGS_ROOT_DIR):
         self.base_dir = base_dir
@@ -110,7 +139,7 @@ class StrategyLogManager:
             with open(path, "a", encoding="utf-8") as f:
                 f.write(line)
 
-    def record_trade(self, strategy_name, mode, coin, side, entry_price, liq_price, exit_price, peak_pnl, trail_active, pnl_dollars, reason):
+    def record_trade(self, strategy_name, mode, coin, side, entry_price, liq_price, exit_price, peak_pnl, trail_active, pnl_dollars, reason, close_bucket):
         slug = safe_slug(strategy_name)
         s_dir = self.ensure_strategy_dir(strategy_name)
         csv_path = os.path.join(s_dir, f"{slug}_trades.csv")
@@ -119,7 +148,8 @@ class StrategyLogManager:
             "mode": mode, "strategy": strategy_name, "coin": coin, "side": side,
             "entry_price": f"{entry_price:.6f}", "liq_price": f"{liq_price:.6f}",
             "exit_price": f"{exit_price:.6f}", "peak_pnl": f"{peak_pnl:+.2f}",
-            "trail_active": str(trail_active), "pnl_dollars": f"{pnl_dollars:+.2f}", "reason": reason,
+            "trail_active": str(trail_active), "pnl_dollars": f"{pnl_dollars:+.2f}",
+            "reason": reason, "close_bucket": close_bucket,
         }
         with self.lock:
             exists = os.path.exists(csv_path) and os.path.getsize(csv_path) > 0
@@ -369,7 +399,7 @@ class FuturesBotEngine:
         }
         self._load_state()
         for s in self.strategy_names:
-            self.append_log("Ready ($3,000 max cap | $500 @ 15x | 10m scan warmup). Click Start.", s)
+            self.append_log("Ready ($3,000 cap | $500 @ 15x | SL -$10 | BE +$10 | Ladder TP +$90). Click Start.", s)
 
     def _warmup_remaining_locked(self) -> float:
         if not self.running:
@@ -399,7 +429,11 @@ class FuturesBotEngine:
                 if s in self.strategy_states:
                     st = self.strategy_states[s]
                     st["open_positions"] = sd.get("open_positions", {})
-                    st["closed_trades"] = sd.get("closed_trades", [])[-200:]
+                    closed = sd.get("closed_trades", [])[-200:]
+                    for t in closed:
+                        if "close_bucket" not in t:
+                            t["close_bucket"] = classify_close_bucket(float(t.get("pnl", 0.0)), str(t.get("reason", "")))
+                    st["closed_trades"] = closed
                     st["realized_pnl"] = float(sd.get("realized_pnl", 0.0))
                     st["liquidated_count"] = int(sd.get("liquidated_count", 0))
         except Exception:
@@ -517,6 +551,9 @@ class FuturesBotEngine:
         if reason.startswith("LIQUIDATED"):
             st["liquidated_count"] += 1
             pnl = max(pnl, -POSITION_MARGIN)
+        bucket = classify_close_bucket(pnl, reason)
+        if bucket == "BE" and abs(pnl) < 1e-9:
+            pnl = BE_PROFIT_LOCK
         st["realized_pnl"] += pnl
         liq_p = float(pos.get("liq_price", estimate_liq_price(float(pos["entry"]), pos["side"])))
         now_dt = datetime.now()
@@ -527,10 +564,25 @@ class FuturesBotEngine:
             "entry": float(pos["entry"]),
             "liq_price": liq_p,
             "exit": float(exit_p),
+            "peak_pnl": float(pos.get("peak_pnl", pnl)),
             "pnl": float(pnl),
             "reason": reason,
+            "close_bucket": bucket,
         })
-        self.log_manager.record_trade(st["name"], "PAPER" if self.dry_run else "LIVE", coin, pos["side"], float(pos["entry"]), liq_p, float(exit_p), float(pos.get("peak_pnl", pnl)), bool(pos.get("trail_active", False) or pos.get("be_active", False)), float(pnl), reason)
+        self.log_manager.record_trade(
+            st["name"],
+            "PAPER" if self.dry_run else "LIVE",
+            coin,
+            pos["side"],
+            float(pos["entry"]),
+            liq_p,
+            float(exit_p),
+            float(pos.get("peak_pnl", pnl)),
+            bool(pos.get("trail_active", False) or pos.get("be_active", False)),
+            float(pnl),
+            reason,
+            bucket,
+        )
 
     def _eval_coin(self, strat: str, coin: str, df_raw: pd.DataFrame):
         if strat == "Supertrend + ADX":
@@ -673,7 +725,6 @@ class FuturesBotEngine:
                 changed = False
                 for s, cs in STRATEGY_COINS.items():
                     upnl = 0.0
-                    is_new_plan = s in NEW_PLAN_STRATEGIES
                     for c in cs:
                         if c not in dfs:
                             continue
@@ -693,34 +744,28 @@ class FuturesBotEngine:
                                 peak_val = float(pos["peak_pnl"])
                                 reason = None
 
-                                # Breakeven at +$20 peak (moves SL to Entry $0)
                                 if peak_val >= BE_TRIGGER_PNL:
                                     pos["be_active"] = True
 
-                                effective_sl = BE_PROFIT_LOCK if pos.get("be_active") else SL_DOLLARS
+                                active_trigger, active_lock, ladder_hit, ladder_reason = evaluate_ladder_exit(peak_val, pnl)
+                                if active_trigger is not None:
+                                    pos["trail_active"] = True
+                                    pos["trail_stop_pnl"] = active_trigger
+                                    pos["trail_lock_pnl"] = active_lock
 
-                                if is_new_plan:
-                                    if peak_val > NEW_TRAIL_START:
-                                        pos["trail_active"] = True
-                                        pos["trail_stop_pnl"] = peak_val - NEW_TRAIL_DRAWDOWN
-                                    if is_price_liquidated(pos["side"], p, liq_p, pnl):
-                                        reason = f"LIQUIDATED (@ {liq_p:.4f})"
-                                    elif pos.get("trail_active") and pnl <= (peak_val - NEW_TRAIL_DRAWDOWN):
-                                        lock_lvl = peak_val - NEW_TRAIL_DRAWDOWN
-                                        reason = f"Dynamic Trail (-${NEW_TRAIL_DRAWDOWN:.1f} from Peak +${peak_val:.2f} -> +${lock_lvl:.2f})"
-                                    elif pnl <= effective_sl:
-                                        reason = "Breakeven SL ($0)" if pos.get("be_active") else f"SL (${SL_DOLLARS:.0f})"
-                                else:
-                                    if peak_val >= TRAIL_START:
-                                        pos["trail_active"] = True
-                                    if is_price_liquidated(pos["side"], p, liq_p, pnl):
-                                        reason = f"LIQUIDATED (@ {liq_p:.4f})"
-                                    elif pnl >= TP_DOLLARS:
-                                        reason = f"TP (+${TP_DOLLARS:.0f})"
-                                    elif pos["trail_active"] and pnl <= TRAIL_LOCK:
-                                        reason = f"Trail Lock (+${TRAIL_LOCK:.0f})"
-                                    elif pnl <= effective_sl:
-                                        reason = "Breakeven SL ($0)" if pos.get("be_active") else f"SL (${SL_DOLLARS:.0f})"
+                                if is_price_liquidated(pos["side"], p, liq_p, pnl):
+                                    reason = f"LIQUIDATED (@ {liq_p:.4f})"
+                                elif peak_val >= TP_DOLLARS:
+                                    reason = f"Peak TP (+${TP_DOLLARS:.0f} Touched)"
+                                elif ladder_hit:
+                                    reason = ladder_reason
+                                elif pos.get("be_active") and pnl < BE_PROFIT_LOCK:
+                                    if pnl < 0:
+                                        reason = f"Breakeven SL (Loss {pnl:+.2f})"
+                                    else:
+                                        reason = f"Breakeven SL (Profit {pnl:+.2f})"
+                                elif pnl <= SL_DOLLARS:
+                                    reason = f"SL (${SL_DOLLARS:.0f})"
 
                                 if reason:
                                     self._close_locked(st, c, pos, p, pnl, reason)
@@ -770,28 +815,20 @@ class FuturesBotEngine:
         with self.lock:
             s = self.selected_strategy
             st = self.strategy_states[s]
-            is_new_plan = s in NEW_PLAN_STRATEGIES
             avail_bal = self._available_balance_locked(st)
             eff_bal = self._effective_balance_locked(st)
             warmup_rem = int(np.ceil(self._warmup_remaining_locked()))
             positions_out = []
             for c, p in st["open_positions"].items():
-                be_active = bool(p.get("be_active")) or float(p.get("peak_pnl", 0.0)) >= BE_TRIGGER_PNL
-                if is_new_plan:
-                    if p.get("trail_active"):
-                        lock_val = float(p["peak_pnl"]) - NEW_TRAIL_DRAWDOWN
-                        trail_txt = f"+${lock_val:.2f} ACTIVE (-${NEW_TRAIL_DRAWDOWN:.1f})"
-                    elif be_active:
-                        trail_txt = "BE Entry ($0) ACTIVE"
-                    else:
-                        trail_txt = f"Waiting (BE +${BE_TRIGGER_PNL:.0f})"
+                peak_val = float(p.get("peak_pnl", 0.0))
+                be_active = bool(p.get("be_active")) or peak_val >= BE_TRIGGER_PNL
+                active_trigger, active_lock, _, _ = evaluate_ladder_exit(peak_val, float(p.get("live_pnl", 0.0)))
+                if active_trigger is not None:
+                    trail_txt = f"Lock +${active_lock:.0f} (< +${active_trigger:.0f})"
+                elif be_active:
+                    trail_txt = "BE Entry ($0) ACTIVE"
                 else:
-                    if p.get("trail_active"):
-                        trail_txt = f"+${TRAIL_LOCK:.0f} ACTIVE"
-                    elif be_active:
-                        trail_txt = "BE Entry ($0) ACTIVE"
-                    else:
-                        trail_txt = f"Waiting (BE +${BE_TRIGGER_PNL:.0f} / Lock +${TRAIL_START:.0f})"
+                    trail_txt = f"Waiting (BE +${BE_TRIGGER_PNL:.0f} / Step +$15)"
                 positions_out.append({
                     "coin": c,
                     "strategy": p["strategy"],
@@ -822,20 +859,36 @@ class FuturesBotEngine:
             total_realized = 0.0
             total_unrealized = 0.0
             total_available = 0.0
-            total_open = 0
+            total_open_count = 0
+            total_open_upnl = 0.0
             total_closed = 0
             total_wins = 0
+            total_win_profit = 0.0
             total_losses = 0
+            total_loss_amount = 0.0
+            total_be = 0
+            total_be_pnl = 0.0
             total_liq = 0
 
             for s in self.strategy_names:
                 st = self.strategy_states[s]
                 closed = st["closed_trades"]
                 opens = st["open_positions"]
-                wins = sum(1 for t in closed if float(t.get("pnl", 0.0)) > 0)
-                losses = sum(1 for t in closed if float(t.get("pnl", 0.0)) < 0)
+
+                win_trades = [t for t in closed if classify_close_bucket(float(t.get("pnl", 0.0)), str(t.get("reason", ""))) == "WIN"]
+                loss_trades = [t for t in closed if classify_close_bucket(float(t.get("pnl", 0.0)), str(t.get("reason", ""))) == "LOSS"]
+                be_trades = [t for t in closed if classify_close_bucket(float(t.get("pnl", 0.0)), str(t.get("reason", ""))) == "BE"]
+
+                wins = len(win_trades)
+                losses = len(loss_trades)
+                be_cnt = len(be_trades)
+                win_profit = sum(float(t.get("pnl", 0.0)) for t in win_trades)
+                loss_amount = sum(float(t.get("pnl", 0.0)) for t in loss_trades)
+                be_pnl = sum(float(t.get("pnl", 0.0)) for t in be_trades)
+
                 closed_cnt = len(closed)
                 open_cnt = len(opens)
+                open_upnl = sum(float(p.get("live_pnl", 0.0)) for p in opens.values())
                 rpnl = float(st["realized_pnl"])
                 upnl = float(st["unrealized_pnl"])
                 avail = self._available_balance_locked(st)
@@ -845,19 +898,30 @@ class FuturesBotEngine:
                 total_realized += rpnl
                 total_unrealized += upnl
                 total_available += avail
-                total_open += open_cnt
+                total_open_count += open_cnt
+                total_open_upnl += open_upnl
                 total_closed += closed_cnt
                 total_wins += wins
+                total_win_profit += win_profit
                 total_losses += losses
+                total_loss_amount += loss_amount
+                total_be += be_cnt
+                total_be_pnl += be_pnl
                 total_liq += liq
 
                 summary_rows.append({
                     "strategy": s,
-                    "available_balance": avail,
                     "open_count": open_cnt,
-                    "closed_count": closed_cnt,
-                    "wins": wins,
+                    "open_upnl": open_upnl,
+                    "net_realized_pnl": rpnl,
+                    "be_pnl": be_pnl,
+                    "be_count": be_cnt,
+                    "loss_amount": loss_amount,
                     "losses": losses,
+                    "win_profit": win_profit,
+                    "wins": wins,
+                    "closed_count": closed_cnt,
+                    "available_balance": avail,
                     "win_rate": f"{win_rate:.1f}%",
                     "liquidations": liq,
                     "unrealized_pnl": upnl,
@@ -874,6 +938,7 @@ class FuturesBotEngine:
                         "side": p["side"],
                         "entry": f"{float(p['entry']):.4f}",
                         "exit_or_curr": f"{float(p['current_price']):.4f}",
+                        "peak_pnl": float(p.get("peak_pnl", 0.0)),
                         "pnl": float(p["live_pnl"]),
                         "reason": "Running",
                     })
@@ -887,6 +952,7 @@ class FuturesBotEngine:
                         "side": t["side"],
                         "entry": f"{float(t['entry']):.4f}",
                         "exit_or_curr": f"{float(t['exit']):.4f}",
+                        "peak_pnl": float(t.get("peak_pnl", t.get("pnl", 0.0))),
                         "pnl": float(t["pnl"]),
                         "reason": t.get("reason", "-"),
                     })
@@ -897,10 +963,16 @@ class FuturesBotEngine:
                 "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                 "totals": {
                     "available_balance": total_available,
-                    "open_count": total_open,
-                    "closed_count": total_closed,
-                    "wins": total_wins,
+                    "open_count": total_open_count,
+                    "open_upnl": total_open_upnl,
+                    "net_realized_pnl": total_realized,
+                    "be_pnl": total_be_pnl,
+                    "be_count": total_be,
+                    "loss_amount": total_loss_amount,
                     "losses": total_losses,
+                    "win_profit": total_win_profit,
+                    "wins": total_wins,
+                    "closed_count": total_closed,
                     "win_rate": f"{overall_wr:.1f}%",
                     "liquidations": total_liq,
                     "unrealized_pnl": total_unrealized,
@@ -945,9 +1017,13 @@ HTML = r"""<!DOCTYPE html>
     .avail { color: #38bdf8; font-weight: 700; }
     .logs { background: #020617; padding: 10px; height: 220px; overflow-y: auto; border-radius: 8px; font-family: monospace; font-size: 12px; white-space: pre-wrap; border: 1px solid #1e293b; }
     .modal { display: none; position: fixed; inset: 0; background: rgba(2, 6, 23, 0.85); z-index: 1000; overflow-y: auto; padding: 20px; }
-    .modal-box { max-width: 1150px; margin: 0 auto; background: #111827; border: 1px solid #334155; border-radius: 10px; padding: 16px; }
+    .modal-box { max-width: 1280px; margin: 0 auto; background: #111827; border: 1px solid #334155; border-radius: 10px; padding: 16px; }
     .modal-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; border-bottom: 1px solid #1e293b; padding-bottom: 10px; margin-bottom: 12px; flex-wrap: wrap; }
     .sec-title { font-size: 14px; font-weight: 700; color: #38bdf8; margin: 14px 0 8px; }
+    .ltr-box { direction: ltr; text-align: left; }
+    .ltr-box th, .ltr-box td { text-align: center; }
+    .ltr-box td.strat-col { text-align: left; font-weight: 700; }
+    .total-row td { background: #1e293b; font-weight: 700; border-top: 2px solid #475569; }
   </style>
 </head>
 <body>
@@ -989,23 +1065,32 @@ HTML = r"""<!DOCTYPE html>
         </div>
       </div>
       <div class="kpis" id="repKpis" style="padding:0 0 10px 0;"></div>
-      <div class="sec-title">Strategy-Wise Summary</div>
-      <div class="tbox">
+      <div class="sec-title">Strategy-Wise Summary Chart (Left-to-Right)</div>
+      <div class="tbox ltr-box">
         <table>
           <thead>
             <tr>
-              <th>Strategy</th><th>Available Balance</th><th>Open</th><th>Closed</th><th>Wins</th><th>Losses</th><th>Win Rate</th><th>Liq</th><th>Unrealized PnL</th><th>Realized PnL</th><th>Net PnL</th>
+              <th>Open Trades ($ Unrealized)</th>
+              <th>Net Realized PnL ($)</th>
+              <th>BE Fees / Slippage ($)</th>
+              <th>BE Trades</th>
+              <th>Total Loss ($)</th>
+              <th>SL / Loss Trades</th>
+              <th>Total Profit ($)</th>
+              <th>Win Trades</th>
+              <th>Closed Trades</th>
+              <th>Strategy</th>
             </tr>
           </thead>
           <tbody id="repStratBody"></tbody>
         </table>
       </div>
-      <div class="sec-title">All Trades Log (With Timestamp)</div>
+      <div class="sec-title">Individual Trades / Candle Log</div>
       <div class="tbox">
         <table>
           <thead>
             <tr>
-              <th>Time</th><th>Status</th><th>Strategy</th><th>Coin</th><th>Side</th><th>Entry</th><th>Current / Exit</th><th>PnL</th><th>Reason</th>
+              <th>Time</th><th>Status</th><th>Strategy</th><th>Coin</th><th>Side</th><th>Entry</th><th>Current / Exit</th><th>Peak PnL</th><th>PnL</th><th>Reason</th>
             </tr>
           </thead>
           <tbody id="repTradesBody"></tbody>
@@ -1017,6 +1102,7 @@ HTML = r"""<!DOCTYPE html>
   <script>
     const fmt = n => (n >= 0 ? '+$' : '-$') + Math.abs(n).toFixed(2);
     const fmtUsd = n => '$' + Number(n || 0).toLocaleString('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 2});
+    const pnlCls = n => (n > 0 ? 'pos' : (n < 0 ? 'neg' : ''));
     const fmtTimer = sec => {
       const m = Math.floor(sec / 60);
       const s = sec % 60;
@@ -1050,28 +1136,42 @@ HTML = r"""<!DOCTYPE html>
         const t = r.totals;
         document.getElementById('repKpis').innerHTML = `
           <div class="kpi"><div>Total Available</div><div class="avail">${fmtUsd(t.available_balance)}</div></div>
-          <div class="kpi"><div>Total Open</div><div>${t.open_count}</div></div>
-          <div class="kpi"><div>Total Closed</div><div>${t.closed_count} (W:${t.wins} / L:${t.losses})</div></div>
+          <div class="kpi"><div>Total Open</div><div>${t.open_count} (${fmt(t.open_upnl)})</div></div>
+          <div class="kpi"><div>Total Closed</div><div>${t.closed_count} (W:${t.wins} / L:${t.losses} / BE:${t.be_count})</div></div>
           <div class="kpi"><div>Win Rate</div><div>${t.win_rate}</div></div>
-          <div class="kpi"><div>Unrealized PnL</div><div class="${t.unrealized_pnl>=0?'pos':'neg'}">${fmt(t.unrealized_pnl)}</div></div>
-          <div class="kpi"><div>Realized PnL</div><div class="${t.realized_pnl>=0?'pos':'neg'}">${fmt(t.realized_pnl)}</div></div>
-          <div class="kpi"><div>Net Total PnL</div><div class="${t.net_pnl>=0?'pos':'neg'}">${fmt(t.net_pnl)}</div></div>
+          <div class="kpi"><div>Unrealized PnL</div><div class="${pnlCls(t.unrealized_pnl)}">${fmt(t.unrealized_pnl)}</div></div>
+          <div class="kpi"><div>Realized PnL</div><div class="${pnlCls(t.realized_pnl)}">${fmt(t.realized_pnl)}</div></div>
+          <div class="kpi"><div>Net Total PnL</div><div class="${pnlCls(t.net_pnl)}">${fmt(t.net_pnl)}</div></div>
         `;
-        document.getElementById('repStratBody').innerHTML = r.strategies.map(s => `
+        const stratRowsHtml = r.strategies.map(s => `
           <tr>
-            <td style="text-align:left;font-weight:700;">${s.strategy}</td>
-            <td class="avail">${fmtUsd(s.available_balance)}</td>
-            <td>${s.open_count}</td>
+            <td>${s.open_count} (${fmt(s.open_upnl)})</td>
+            <td class="${pnlCls(s.net_realized_pnl)}">${fmt(s.net_realized_pnl)}</td>
+            <td class="${pnlCls(s.be_pnl)}">${fmt(s.be_pnl)}</td>
+            <td>${s.be_count}</td>
+            <td class="${pnlCls(s.loss_amount)}">${fmt(s.loss_amount)}</td>
+            <td>${s.losses}</td>
+            <td class="${pnlCls(s.win_profit)}">${fmt(s.win_profit)}</td>
+            <td>${s.wins}</td>
             <td>${s.closed_count}</td>
-            <td class="pos">${s.wins}</td>
-            <td class="neg">${s.losses}</td>
-            <td>${s.win_rate}</td>
-            <td>${s.liquidations}</td>
-            <td class="${s.unrealized_pnl>=0?'pos':'neg'}">${fmt(s.unrealized_pnl)}</td>
-            <td class="${s.realized_pnl>=0?'pos':'neg'}">${fmt(s.realized_pnl)}</td>
-            <td class="${s.net_pnl>=0?'pos':'neg'}">${fmt(s.net_pnl)}</td>
+            <td class="strat-col">${s.strategy}</td>
           </tr>
         `).join('');
+        const totalRowHtml = `
+          <tr class="total-row">
+            <td>${t.open_count} (${fmt(t.open_upnl)})</td>
+            <td class="${pnlCls(t.net_realized_pnl)}">${fmt(t.net_realized_pnl)}</td>
+            <td class="${pnlCls(t.be_pnl)}">${fmt(t.be_pnl)}</td>
+            <td>${t.be_count}</td>
+            <td class="${pnlCls(t.loss_amount)}">${fmt(t.loss_amount)}</td>
+            <td>${t.losses}</td>
+            <td class="${pnlCls(t.win_profit)}">${fmt(t.win_profit)}</td>
+            <td>${t.wins}</td>
+            <td>${t.closed_count}</td>
+            <td class="strat-col">Total</td>
+          </tr>
+        `;
+        document.getElementById('repStratBody').innerHTML = stratRowsHtml + totalRowHtml;
         document.getElementById('repTradesBody').innerHTML = r.trades.length ? r.trades.map(tr => `
           <tr>
             <td>${tr.time}</td>
@@ -1081,10 +1181,11 @@ HTML = r"""<!DOCTYPE html>
             <td>${tr.side}</td>
             <td>${tr.entry}</td>
             <td>${tr.exit_or_curr}</td>
-            <td class="${tr.pnl>=0?'pos':'neg'}">${fmt(tr.pnl)}</td>
+            <td class="${pnlCls(tr.peak_pnl)}">${fmt(tr.peak_pnl)}</td>
+            <td class="${pnlCls(tr.pnl)}">${fmt(tr.pnl)}</td>
             <td>${tr.reason}</td>
           </tr>
-        `).join('') : `<tr><td colspan="9">No trades recorded yet.</td></tr>`;
+        `).join('') : `<tr><td colspan="10">No trades recorded yet.</td></tr>`;
       } catch (e) {
         document.getElementById('repTime').textContent = 'Report error: ' + e;
       }
@@ -1121,7 +1222,7 @@ HTML = r"""<!DOCTYPE html>
         document.getElementById('up').textContent = fmt(d.unrealized_pnl);
         document.getElementById('rp').textContent = fmt(d.realized_pnl);
         document.getElementById('sc').innerHTML = d.scanner.map(r => `<tr><td>${r.coin}</td><td>${r.price}</td><td>${r.indicator}</td><td>${r.filter}</td><td>${r.signal}</td><td>${r.status}</td><td>${r.updated}</td></tr>`).join('');
-        document.getElementById('ps').innerHTML = d.positions.length ? d.positions.map(p => `<tr><td>${p.coin}</td><td>${p.side}</td><td>${p.entry}</td><td>${p.liq_price}</td><td>${p.current}</td><td class="${p.live_pnl_num>=0?'pos':'neg'}">${p.live_pnl}</td><td>${p.peak_pnl}</td><td>${p.trail_lock}</td><td><button type="button" onclick="post('/api/close-trade',{coin:'${p.coin}'})">Close</button></td></tr>`).join('') : `<tr><td colspan="9">No open positions</td></tr>`;
+        document.getElementById('ps').innerHTML = d.positions.length ? d.positions.map(p => `<tr><td>${p.coin}</td><td>${p.side}</td><td>${p.entry}</td><td>${p.liq_price}</td><td>${p.current}</td><td class="${pnlCls(p.live_pnl_num)}">${p.live_pnl}</td><td>${p.peak_pnl}</td><td>${p.trail_lock}</td><td><button type="button" onclick="post('/api/close-trade',{coin:'${p.coin}'})">Close</button></td></tr>`).join('') : `<tr><td colspan="9">No open positions</td></tr>`;
         document.getElementById('lg').textContent = d.logs.length ? d.logs.join('\n') : 'No logs yet.';
       } catch (e) {
         const stEl = document.getElementById('st');
