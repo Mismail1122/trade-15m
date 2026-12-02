@@ -1066,21 +1066,21 @@ HTML = r"""<!DOCTYPE html>
         </div>
       </div>
       <div class="kpis" id="repKpis" style="padding:0 0 10px 0;"></div>
-      <div class="sec-title">Strategy-Wise Summary Chart (Left-to-Right)</div>
+      <div class="sec-title">Strategy-Wise Summary Chart (Right-to-Left Order)</div>
       <div class="tbox ltr-box">
         <table>
           <thead>
             <tr>
-              <th>Open Trades ($ Unrealized)</th>
-              <th>Net Realized PnL ($)</th>
-              <th>BE Fees / Slippage ($)</th>
-              <th>BE Trades</th>
-              <th>Total Loss ($)</th>
-              <th>SL / Loss Trades</th>
-              <th>Total Profit ($)</th>
-              <th>Win Trades</th>
-              <th>Closed Trades</th>
               <th>Strategy</th>
+              <th>Closed Trades</th>
+              <th>Win Trades</th>
+              <th>Total Profit ($)</th>
+              <th>SL / Loss Trades</th>
+              <th>Total Loss ($)</th>
+              <th>BE Trades</th>
+              <th>BE Fees / Slippage ($)</th>
+              <th>Net Realized PnL ($)</th>
+              <th>Open Trades ($ Unrealized)</th>
             </tr>
           </thead>
           <tbody id="repStratBody"></tbody>
@@ -1146,30 +1146,30 @@ HTML = r"""<!DOCTYPE html>
         `;
         const stratRowsHtml = r.strategies.map(s => `
           <tr>
-            <td>${s.open_count} (${fmt(s.open_upnl)})</td>
-            <td class="${pnlCls(s.net_realized_pnl)}">${fmt(s.net_realized_pnl)}</td>
-            <td class="${pnlCls(s.be_pnl)}">${fmt(s.be_pnl)}</td>
-            <td>${s.be_count}</td>
-            <td class="${pnlCls(s.loss_amount)}">${fmt(s.loss_amount)}</td>
-            <td>${s.losses}</td>
-            <td class="${pnlCls(s.win_profit)}">${fmt(s.win_profit)}</td>
-            <td>${s.wins}</td>
-            <td>${s.closed_count}</td>
             <td class="strat-col">${s.strategy}</td>
+            <td>${s.closed_count}</td>
+            <td>${s.wins}</td>
+            <td class="${pnlCls(s.win_profit)}">${fmt(s.win_profit)}</td>
+            <td>${s.losses}</td>
+            <td class="${pnlCls(s.loss_amount)}">${fmt(s.loss_amount)}</td>
+            <td>${s.be_count}</td>
+            <td class="${pnlCls(s.be_pnl)}">${fmt(s.be_pnl)}</td>
+            <td class="${pnlCls(s.net_realized_pnl)}">${fmt(s.net_realized_pnl)}</td>
+            <td>${s.open_count} (${fmt(s.open_upnl)})</td>
           </tr>
         `).join('');
         const totalRowHtml = `
           <tr class="total-row">
-            <td>${t.open_count} (${fmt(t.open_upnl)})</td>
-            <td class="${pnlCls(t.net_realized_pnl)}">${fmt(t.net_realized_pnl)}</td>
-            <td class="${pnlCls(t.be_pnl)}">${fmt(t.be_pnl)}</td>
-            <td>${t.be_count}</td>
-            <td class="${pnlCls(t.loss_amount)}">${fmt(t.loss_amount)}</td>
-            <td>${t.losses}</td>
-            <td class="${pnlCls(t.win_profit)}">${fmt(t.win_profit)}</td>
-            <td>${t.wins}</td>
-            <td>${t.closed_count}</td>
             <td class="strat-col">Total</td>
+            <td>${t.closed_count}</td>
+            <td>${t.wins}</td>
+            <td class="${pnlCls(t.win_profit)}">${fmt(t.win_profit)}</td>
+            <td>${t.losses}</td>
+            <td class="${pnlCls(t.loss_amount)}">${fmt(t.loss_amount)}</td>
+            <td>${t.be_count}</td>
+            <td class="${pnlCls(t.be_pnl)}">${fmt(t.be_pnl)}</td>
+            <td class="${pnlCls(t.net_realized_pnl)}">${fmt(t.net_realized_pnl)}</td>
+            <td>${t.open_count} (${fmt(t.open_upnl)})</td>
           </tr>
         `;
         document.getElementById('repStratBody').innerHTML = stratRowsHtml + totalRowHtml;
