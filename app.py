@@ -1021,6 +1021,7 @@ HTML = r"""<!DOCTYPE html>
     .modal-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; border-bottom: 1px solid #1e293b; padding-bottom: 10px; margin-bottom: 12px; flex-wrap: wrap; }
     .sec-title { font-size: 14px; font-weight: 700; color: #38bdf8; margin: 14px 0 8px; }
     .ltr-box { direction: ltr; text-align: left; }
+    .ltr-box table { direction: ltr; }
     .ltr-box th, .ltr-box td { text-align: center; }
     .ltr-box td.strat-col { text-align: left; font-weight: 700; }
     .total-row td { background: #1e293b; font-weight: 700; border-top: 2px solid #475569; }
@@ -1172,7 +1173,9 @@ HTML = r"""<!DOCTYPE html>
           </tr>
         `;
         document.getElementById('repStratBody').innerHTML = stratRowsHtml + totalRowHtml;
-        document.getElementById('repTradesBody').innerHTML = r.trades.length ? r.trades.map(tr => `
+        const ltrBox = document.querySelector('.ltr-box');
+      if (ltrBox) ltrBox.scrollLeft = 0;
+      document.getElementById('repTradesBody').innerHTML = r.trades.length ? r.trades.map(tr => `
           <tr>
             <td>${tr.time}</td>
             <td>${tr.status}</td>
