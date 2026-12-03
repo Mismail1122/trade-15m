@@ -1,8 +1,0 @@
-__pycache__/
-*.py[cod]
-runtime_data_bybit/
-strategy_logs_bybit/
-*.log
-.venv/
-venv/
-.env
